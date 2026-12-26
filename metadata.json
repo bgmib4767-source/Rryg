@@ -1,0 +1,8 @@
+{
+  "name": "Jarvis",
+  "description": "Monochrome voice-first AI phone assistant with 3D Fibonacci orb, offline wake word, Gemini Live conversation with Telugu voice support, and accessibility phone control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,249 @@
+package com.jarvis.assistant.service
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import com.jarvis.assistant.data.JarvisPreferences
+import com.jarvis.assistant.live.LiveVoiceSession
+import com.jarvis.assistant.tools.ToolDispatcher
+import com.jarvis.assistant.ui.orb.OrbState
+import com.jarvis.assistant.wake.VoskModelLoader
+import com.jarvis.assistant.wake.WakeWordEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * Serializes all microphone ownership transitions so only WakeWordEngine OR LiveVoiceSession
+ * holds the microphone at any instant.
+ */
+class JarvisController private constructor(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val prefs = JarvisPreferences.getInstance(appContext)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val micMutex = Mutex()
+    private val toolDispatcher = ToolDispatcher(appContext, prefs)
+
+    private val _orbState = MutableStateFlow(OrbState.STANDBY)
+    val orbState: StateFlow<OrbState> = _orbState.asStateFlow()
+
+    private val _audioLevel = MutableStateFlow(0f)
+    val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+
+    private val _transientError = MutableStateFlow<String?>(null)
+    val transientError: StateFlow<String?> = _transientError.asStateFlow()
+
+    @Volatile
+    private var liveSession: LiveVoiceSession? = null
+    @Volatile
+    private var wakeEngine: WakeWordEngine? = null
+    @Volatile
+    private var errorClearJob: Job? = null
+
+    /** Pre-warms the Vosk model in background so first wake start or restart is fast. */
+    fun prewarmWakeModel() {
+        if (!prefs.state.value.wakeWordEnabled) return
+        scope.launch(Dispatchers.IO) {
+            VoskModelLoader.getOrLoadModel(appContext)
+        }
+    }
+
+    fun syncForegroundServiceAndWake() {
+        val hasMic = hasMicPermission()
+        if (prefs.state.value.wakeWordEnabled && hasMic) {
+            JarvisForegroundService.start(appContext)
+        } else {
+            JarvisForegroundService.stop(appContext)
+            stopWakeListening()
+        }
+    }
+
+    fun startWakeListeningIfEligible() {
+        scope.launch {
+            micMutex.withLock {
+                if (liveSession != null) return@withLock
+                if (!prefs.state.value.wakeWordEnabled || !hasMicPermission()) return@withLock
+                if (wakeEngine != null) return@withLock
+
+                val modelResult = VoskModelLoader.getOrLoadModel(appContext)
+                val model = modelResult.getOrNull()
+                if (model == null) {
+                    showTransientError("wake model failed")
+                    return@withLock
+                }
+
+                val engine = WakeWordEngine(
+                    onWakeDetected = {
+                        onWakePhraseHit()
+                    },
+                    onError = { msg ->
+                        showTransientError(msg)
+                    },
+                )
+                if (engine.start(model)) {
+                    wakeEngine = engine
+                    updateNotificationState(active = false)
+                }
+            }
+        }
+    }
+
+    fun stopWakeListening() {
+        scope.launch {
+            micMutex.withLock {
+                wakeEngine?.stopSynchronously()
+                wakeEngine = null
+            }
+        }
+    }
+
+    fun toggleFromOrbTap() {
+        scope.launch {
+            val active = micMutex.withLock { liveSession != null }
+            if (active) {
+                stopLiveSessionInternal()
+            } else {
+                startLiveSessionInternal()
+            }
+        }
+    }
+
+    fun cancelActiveTaskOrSession() {
+        toolDispatcher.cancelCurrentTask()
+        scope.launch {
+            stopLiveSessionInternal()
+        }
+    }
+
+    fun showTransientError(message: String) {
+        errorClearJob?.cancel()
+        _transientError.value = message.lowercase()
+        errorClearJob = scope.launch {
+            delay(4_500L)
+            _transientError.value = null
+        }
+    }
+
+    private fun onWakePhraseHit() {
+        scope.launch {
+            startLiveSessionInternal()
+        }
+    }
+
+    private suspend fun startLiveSessionInternal() {
+        micMutex.withLock {
+            if (liveSession != null) return
+
+            // Strictly release wake AudioRecord & Recognizer BEFORE opening LiveVoiceSession.
+            wakeEngine?.stopSynchronously()
+            wakeEngine = null
+
+            if (!prefs.state.value.hasApiKey) {
+                showTransientError("add your api key in settings")
+                restartWakeIfNeededLocked()
+                return
+            }
+
+            if (!hasMicPermission()) {
+                showTransientError("microphone permission required")
+                return
+            }
+
+            toolDispatcher.resetForNewSession()
+            val session = LiveVoiceSession(
+                context = appContext,
+                prefs = prefs,
+                toolDispatcher = toolDispatcher,
+                onStateChange = { state ->
+                    _orbState.value = state
+                },
+                onAudioLevel = { level ->
+                    _audioLevel.value = level
+                },
+                onTaskRunningChanged = { running ->
+                    updateNotificationState(active = true, taskRunning = running)
+                },
+                onError = { err ->
+                    showTransientError(err)
+                },
+                onEnded = {
+                    scope.launch {
+                        micMutex.withLock {
+                            liveSession = null
+                            _orbState.value = OrbState.STANDBY
+                            _audioLevel.value = 0f
+                            updateNotificationState(active = false)
+                            restartWakeIfNeededLocked()
+                        }
+                    }
+                },
+            )
+            liveSession = session
+            updateNotificationState(active = true, taskRunning = false)
+            session.start()
+        }
+    }
+
+    private suspend fun stopLiveSessionInternal() {
+        val toStop = micMutex.withLock {
+            val current = liveSession
+            liveSession = null
+            current
+        }
+        toStop?.stop()
+    }
+
+    private suspend fun restartWakeIfNeededLocked() {
+        if (!prefs.state.value.wakeWordEnabled || !hasMicPermission() || liveSession != null) return
+        val model = VoskModelLoader.getOrLoadModel(appContext).getOrNull() ?: return
+        val engine = WakeWordEngine(
+            onWakeDetected = { onWakePhraseHit() },
+            onError = { msg -> showTransientError(msg) },
+        )
+        if (engine.start(model)) {
+            wakeEngine = engine
+        }
+    }
+
+    private fun updateNotificationState(active: Boolean, taskRunning: Boolean = false) {
+        if (!prefs.state.value.wakeWordEnabled || !hasMicPermission()) return
+        val text = when {
+            taskRunning -> "running task"
+            active -> "listening"
+            else -> "listening for hey jarvis"
+        }
+        JarvisForegroundService.updateNotification(
+            appContext,
+            statusText = text,
+            showStop = active || taskRunning,
+        )
+    }
+
+    private fun hasMicPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    companion object {
+        @Volatile
+        private var instance: JarvisController? = null
+
+        fun getInstance(context: Context): JarvisController {
+            return instance ?: synchronized(this) {
+                instance ?: JarvisController(context).also { instance = it }
+            }
+        }
+    }
+}
