@@ -319,50 +319,59 @@ class LiveVoiceSession(
         onTaskRunningChanged(true)
 
         scope.launch {
-            val responses = JsonArray()
-            for (elem in calls) {
-                if (stopped.get()) break
-                val callObj = elem.asJsonObject ?: continue
-                val id = callObj.get("id")?.asString.orEmpty()
-                val name = callObj.get("name")?.asString.orEmpty()
-                val args = callObj.getAsJsonObject("args") ?: JsonObject()
-
-                val resultMap = try {
-                    toolDispatcher.dispatch(name, args)
-                } catch (c: CancellationException) {
-                    throw c
-                } catch (t: Throwable) {
-                    mapOf("ok" to false, "error" to (t.message ?: "tool_error"))
-                }
-
-                if (name == "set_voice" && resultMap["ok"] == true) {
-                    val newVoice = resultMap["voice"] as? String
-                    if (!newVoice.isNullOrEmpty()) {
-                        pendingVoiceSwitch = newVoice
+            try {
+                val responses = JsonArray()
+                for (elem in calls) {
+                    if (stopped.get()) break
+                    if (!elem.isJsonObject) continue
+                    val callObj = elem.asJsonObject
+                    val id = callObj.get("id")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                    val name = callObj.get("name")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                    val argsElem = callObj.get("args")
+                    val args = if (argsElem != null && argsElem.isJsonObject) {
+                        argsElem.asJsonObject
+                    } else {
+                        JsonObject()
                     }
+
+                    val resultMap = try {
+                        toolDispatcher.dispatch(name, args)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        mapOf("ok" to false, "error" to (t.message ?: "tool_error"))
+                    }
+
+                    if (name == "set_voice" && resultMap["ok"] == true) {
+                        val newVoice = resultMap["voice"] as? String
+                        if (!newVoice.isNullOrEmpty()) {
+                            pendingVoiceSwitch = newVoice
+                        }
+                    }
+
+                    val respWrapper = JsonObject().apply {
+                        if (id.isNotEmpty()) addProperty("id", id)
+                        addProperty("name", name)
+                        add("response", gson.toJsonTree(resultMap))
+                    }
+                    responses.add(respWrapper)
                 }
 
-                val respWrapper = JsonObject().apply {
-                    if (id.isNotEmpty()) addProperty("id", id)
-                    addProperty("name", name)
-                    add("response", gson.toJsonTree(resultMap))
+                if (!stopped.get() && responses.size() > 0) {
+                    val payload = JsonObject().apply {
+                        add(
+                            "toolResponse",
+                            JsonObject().apply {
+                                add("functionResponses", responses)
+                            },
+                        )
+                    }
+                    runCatching { ws.send(payload.toString()) }
+                    touchActivity()
                 }
-                responses.add(respWrapper)
+            } finally {
+                onTaskRunningChanged(false)
             }
-
-            if (!stopped.get()) {
-                val payload = JsonObject().apply {
-                    add(
-                        "toolResponse",
-                        JsonObject().apply {
-                            add("functionResponses", responses)
-                        },
-                    )
-                }
-                ws.send(payload.toString())
-                touchActivity()
-            }
-            onTaskRunningChanged(false)
         }
     }
 

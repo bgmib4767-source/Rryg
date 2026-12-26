@@ -174,20 +174,8 @@ class JarvisController private constructor(context: Context) {
                 ApiProvider.GEMINI -> geminiKey.isEmpty() && openRouterKey.isNotEmpty()
             }
 
-            val onSessionEnded: () -> Unit = {
-                scope.launch {
-                    micMutex.withLock {
-                        liveSession = null
-                        openRouterSession = null
-                        _orbState.value = OrbState.STANDBY
-                        _audioLevel.value = 0f
-                        updateNotificationState(active = false)
-                        restartWakeIfNeededLocked()
-                    }
-                }
-            }
-
             if (useOpenRouter) {
+                var created: OpenRouterSession? = null
                 val session = OpenRouterSession(
                     context = appContext,
                     prefs = prefs,
@@ -198,12 +186,35 @@ class JarvisController private constructor(context: Context) {
                         updateNotificationState(active = true, taskRunning = running)
                     },
                     onError = { err -> showTransientError(err) },
-                    onEnded = onSessionEnded,
+                    onEnded = {
+                        scope.launch {
+                            micMutex.withLock {
+                                if (openRouterSession === created) {
+                                    openRouterSession = null
+                                }
+                                if (!hasActiveSession()) {
+                                    _orbState.value = OrbState.STANDBY
+                                    _audioLevel.value = 0f
+                                    updateNotificationState(active = false)
+                                    restartWakeIfNeededLocked()
+                                }
+                            }
+                        }
+                    },
                 )
+                created = session
                 openRouterSession = session
                 updateNotificationState(active = true, taskRunning = false)
-                session.start()
+                runCatching { session.start() }.onFailure { err ->
+                    openRouterSession = null
+                    _orbState.value = OrbState.STANDBY
+                    _audioLevel.value = 0f
+                    updateNotificationState(active = false)
+                    showTransientError(err.message ?: "session failed")
+                    restartWakeIfNeededLocked()
+                }
             } else {
+                var created: LiveVoiceSession? = null
                 val session = LiveVoiceSession(
                     context = appContext,
                     prefs = prefs,
@@ -214,11 +225,33 @@ class JarvisController private constructor(context: Context) {
                         updateNotificationState(active = true, taskRunning = running)
                     },
                     onError = { err -> showTransientError(err) },
-                    onEnded = onSessionEnded,
+                    onEnded = {
+                        scope.launch {
+                            micMutex.withLock {
+                                if (liveSession === created) {
+                                    liveSession = null
+                                }
+                                if (!hasActiveSession()) {
+                                    _orbState.value = OrbState.STANDBY
+                                    _audioLevel.value = 0f
+                                    updateNotificationState(active = false)
+                                    restartWakeIfNeededLocked()
+                                }
+                            }
+                        }
+                    },
                 )
+                created = session
                 liveSession = session
                 updateNotificationState(active = true, taskRunning = false)
-                session.start()
+                runCatching { session.start() }.onFailure { err ->
+                    liveSession = null
+                    _orbState.value = OrbState.STANDBY
+                    _audioLevel.value = 0f
+                    updateNotificationState(active = false)
+                    showTransientError(err.message ?: "session failed")
+                    restartWakeIfNeededLocked()
+                }
             }
         }
     }

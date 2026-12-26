@@ -91,6 +91,17 @@ object ToolDeclarations {
             )
             add(
                 fn(
+                    "web_search",
+                    "Search Google or YouTube for a query and open the results.",
+                    props {
+                        strProp("query", "Search query text.")
+                        strProp("engine", "Search engine to open.", listOf("google", "youtube"))
+                    },
+                    required = listOf("query"),
+                )
+            )
+            add(
+                fn(
                     "media_control",
                     "Control active media playback.",
                     props {
@@ -106,10 +117,11 @@ object ToolDeclarations {
             add(
                 fn(
                     "set_volume",
-                    "Adjust or set media volume.",
+                    "Adjust or set device volume.",
                     props {
                         intProp("percent", "Target volume percentage 0 to 100.")
-                        strProp("direction", "Relative adjustment.", listOf("up", "down", "mute"))
+                        strProp("direction", "Relative adjustment.", listOf("up", "down", "mute", "unmute", "max"))
+                        strProp("stream", "Audio stream to adjust.", listOf("media", "ring", "alarm", "notification", "call"))
                     },
                 )
             )

@@ -18,6 +18,7 @@ import com.jarvis.assistant.data.JarvisPreferences
 import com.jarvis.assistant.data.LanguageMode
 import com.jarvis.assistant.tools.ToolDispatcher
 import com.jarvis.assistant.ui.orb.OrbState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -153,6 +154,11 @@ class OpenRouterSession(
         withContext(Dispatchers.Main) {
             var engine: TextToSpeech? = null
             engine = TextToSpeech(appContext) { status ->
+                if (stopped.get()) {
+                    runCatching { engine?.shutdown() }
+                    ready.complete(false)
+                    return@TextToSpeech
+                }
                 if (status == TextToSpeech.SUCCESS) {
                     val langMode = prefs.state.value.languageMode
                     val locale = if (langMode == LanguageMode.TELUGU) {
@@ -251,7 +257,7 @@ class OpenRouterSession(
         val model = prefs.state.value.openRouterModel.ifEmpty { JarvisPreferences.DEFAULT_OPENROUTER_MODEL }
         val apiKey = prefs.getOpenRouterApiKey()
 
-        repeat(6) {
+        repeat(10) {
             if (stopped.get()) return null
             val bodyJson = JsonObject().apply {
                 addProperty("model", model)
@@ -279,38 +285,58 @@ class OpenRouterSession(
 
             val root = runCatching { JsonParser.parseString(responseText).asJsonObject }.getOrNull()
                 ?: return null
-            val message = root.getAsJsonArray("choices")
-                ?.firstOrNull()?.asJsonObject
-                ?.getAsJsonObject("message")
+            val choices = root.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
+            val firstChoice = choices?.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+            val message = firstChoice?.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
                 ?: return null
 
             messages.add(message)
 
-            val toolCalls = message.getAsJsonArray("tool_calls")
+            val toolCallsElem = message.get("tool_calls")
+            val toolCalls = if (toolCallsElem != null && toolCallsElem.isJsonArray) {
+                toolCallsElem.asJsonArray
+            } else {
+                null
+            }
             if (toolCalls != null && toolCalls.size() > 0) {
                 onTaskRunningChanged(true)
-                for (elem in toolCalls) {
-                    if (stopped.get()) break
-                    val call = elem.asJsonObject ?: continue
-                    val callId = call.get("id")?.asString.orEmpty()
-                    val fnObj = call.getAsJsonObject("function") ?: continue
-                    val fnName = fnObj.get("name")?.asString.orEmpty()
-                    val argsStr = fnObj.get("arguments")?.asString ?: "{}"
-                    val argsJson = runCatching { JsonParser.parseString(argsStr).asJsonObject }
-                        .getOrElse { JsonObject() }
+                try {
+                    for (elem in toolCalls) {
+                        if (stopped.get()) break
+                        if (!elem.isJsonObject) continue
+                        val call = elem.asJsonObject
+                        val callId = call.get("id")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                        val fnObj = call.get("function")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                        val fnName = fnObj.get("name")?.takeIf { !it.isJsonNull }?.asString.orEmpty()
+                        val argsElem = fnObj.get("arguments")
+                        val argsJson = when {
+                            argsElem == null || argsElem.isJsonNull -> JsonObject()
+                            argsElem.isJsonObject -> argsElem.asJsonObject
+                            argsElem.isJsonPrimitive -> runCatching {
+                                JsonParser.parseString(argsElem.asString.ifBlank { "{}" }).asJsonObject
+                            }.getOrElse { JsonObject() }
+                            else -> JsonObject()
+                        }
 
-                    val toolResult = runCatching { toolDispatcher.dispatch(fnName, argsJson) }
-                        .getOrElse { mapOf("ok" to false, "error" to (it.message ?: "tool_error")) }
+                        val toolResult = try {
+                            toolDispatcher.dispatch(fnName, argsJson)
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (t: Throwable) {
+                            mapOf("ok" to false, "error" to (t.message ?: "tool_error"))
+                        }
 
-                    messages.add(
-                        JsonObject().apply {
-                            addProperty("role", "tool")
-                            addProperty("tool_call_id", callId)
-                            addProperty("content", gson.toJson(toolResult))
-                        },
-                    )
+                        messages.add(
+                            JsonObject().apply {
+                                addProperty("role", "tool")
+                                addProperty("tool_call_id", callId)
+                                addProperty("content", gson.toJson(toolResult))
+                            },
+                        )
+                    }
+                } finally {
+                    onTaskRunningChanged(false)
                 }
-                onTaskRunningChanged(false)
             } else {
                 return message.get("content")?.takeIf { !it.isJsonNull }?.asString?.trim()
             }
