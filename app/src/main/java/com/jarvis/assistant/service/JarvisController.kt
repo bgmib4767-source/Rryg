@@ -4,8 +4,10 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import com.jarvis.assistant.data.ApiProvider
 import com.jarvis.assistant.data.JarvisPreferences
 import com.jarvis.assistant.live.LiveVoiceSession
+import com.jarvis.assistant.live.OpenRouterSession
 import com.jarvis.assistant.tools.ToolDispatcher
 import com.jarvis.assistant.ui.orb.OrbState
 import com.jarvis.assistant.wake.VoskModelLoader
@@ -46,9 +48,13 @@ class JarvisController private constructor(context: Context) {
     @Volatile
     private var liveSession: LiveVoiceSession? = null
     @Volatile
+    private var openRouterSession: OpenRouterSession? = null
+    @Volatile
     private var wakeEngine: WakeWordEngine? = null
     @Volatile
     private var errorClearJob: Job? = null
+
+    private fun hasActiveSession(): Boolean = liveSession != null || openRouterSession != null
 
     /** Pre-warms the Vosk model in background so first wake start or restart is fast. */
     fun prewarmWakeModel() {
@@ -71,7 +77,7 @@ class JarvisController private constructor(context: Context) {
     fun startWakeListeningIfEligible() {
         scope.launch {
             micMutex.withLock {
-                if (liveSession != null) return@withLock
+                if (hasActiveSession()) return@withLock
                 if (!prefs.state.value.wakeWordEnabled || !hasMicPermission()) return@withLock
                 if (wakeEngine != null) return@withLock
 
@@ -109,7 +115,7 @@ class JarvisController private constructor(context: Context) {
 
     fun toggleFromOrbTap() {
         scope.launch {
-            val active = micMutex.withLock { liveSession != null }
+            val active = micMutex.withLock { hasActiveSession() }
             if (active) {
                 stopLiveSessionInternal()
             } else {
@@ -142,13 +148,15 @@ class JarvisController private constructor(context: Context) {
 
     private suspend fun startLiveSessionInternal() {
         micMutex.withLock {
-            if (liveSession != null) return
+            if (hasActiveSession()) return
 
-            // Strictly release wake AudioRecord & Recognizer BEFORE opening LiveVoiceSession.
+            // Strictly release wake AudioRecord & Recognizer BEFORE opening a voice session.
             wakeEngine?.stopSynchronously()
             wakeEngine = null
 
-            if (!prefs.state.value.hasApiKey) {
+            val geminiKey = prefs.getApiKey()
+            val openRouterKey = prefs.getOpenRouterApiKey()
+            if (geminiKey.isEmpty() && openRouterKey.isEmpty()) {
                 showTransientError("add your api key in settings")
                 restartWakeIfNeededLocked()
                 return
@@ -160,51 +168,75 @@ class JarvisController private constructor(context: Context) {
             }
 
             toolDispatcher.resetForNewSession()
-            val session = LiveVoiceSession(
-                context = appContext,
-                prefs = prefs,
-                toolDispatcher = toolDispatcher,
-                onStateChange = { state ->
-                    _orbState.value = state
-                },
-                onAudioLevel = { level ->
-                    _audioLevel.value = level
-                },
-                onTaskRunningChanged = { running ->
-                    updateNotificationState(active = true, taskRunning = running)
-                },
-                onError = { err ->
-                    showTransientError(err)
-                },
-                onEnded = {
-                    scope.launch {
-                        micMutex.withLock {
-                            liveSession = null
-                            _orbState.value = OrbState.STANDBY
-                            _audioLevel.value = 0f
-                            updateNotificationState(active = false)
-                            restartWakeIfNeededLocked()
-                        }
+
+            val useOpenRouter = when (prefs.state.value.apiProvider) {
+                ApiProvider.OPENROUTER -> openRouterKey.isNotEmpty()
+                ApiProvider.GEMINI -> geminiKey.isEmpty() && openRouterKey.isNotEmpty()
+            }
+
+            val onSessionEnded: () -> Unit = {
+                scope.launch {
+                    micMutex.withLock {
+                        liveSession = null
+                        openRouterSession = null
+                        _orbState.value = OrbState.STANDBY
+                        _audioLevel.value = 0f
+                        updateNotificationState(active = false)
+                        restartWakeIfNeededLocked()
                     }
-                },
-            )
-            liveSession = session
-            updateNotificationState(active = true, taskRunning = false)
-            session.start()
+                }
+            }
+
+            if (useOpenRouter) {
+                val session = OpenRouterSession(
+                    context = appContext,
+                    prefs = prefs,
+                    toolDispatcher = toolDispatcher,
+                    onStateChange = { state -> _orbState.value = state },
+                    onAudioLevel = { level -> _audioLevel.value = level },
+                    onTaskRunningChanged = { running ->
+                        updateNotificationState(active = true, taskRunning = running)
+                    },
+                    onError = { err -> showTransientError(err) },
+                    onEnded = onSessionEnded,
+                )
+                openRouterSession = session
+                updateNotificationState(active = true, taskRunning = false)
+                session.start()
+            } else {
+                val session = LiveVoiceSession(
+                    context = appContext,
+                    prefs = prefs,
+                    toolDispatcher = toolDispatcher,
+                    onStateChange = { state -> _orbState.value = state },
+                    onAudioLevel = { level -> _audioLevel.value = level },
+                    onTaskRunningChanged = { running ->
+                        updateNotificationState(active = true, taskRunning = running)
+                    },
+                    onError = { err -> showTransientError(err) },
+                    onEnded = onSessionEnded,
+                )
+                liveSession = session
+                updateNotificationState(active = true, taskRunning = false)
+                session.start()
+            }
         }
     }
 
     private suspend fun stopLiveSessionInternal() {
-        val toStop = micMutex.withLock {
-            val current = liveSession
+        val (live, openRouter) = micMutex.withLock {
+            val currentLive = liveSession
+            val currentOr = openRouterSession
             liveSession = null
-            current
+            openRouterSession = null
+            currentLive to currentOr
         }
-        toStop?.stop()
+        live?.stop()
+        openRouter?.stop()
     }
 
     private suspend fun restartWakeIfNeededLocked() {
-        if (!prefs.state.value.wakeWordEnabled || !hasMicPermission() || liveSession != null) return
+        if (!prefs.state.value.wakeWordEnabled || !hasMicPermission() || hasActiveSession()) return
         val model = VoskModelLoader.getOrLoadModel(appContext).getOrNull() ?: return
         val engine = WakeWordEngine(
             onWakeDetected = { onWakePhraseHit() },

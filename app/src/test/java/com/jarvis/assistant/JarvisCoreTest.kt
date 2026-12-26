@@ -72,7 +72,17 @@ class JarvisCoreTest {
     fun preferencesMasksKeysAndNormalizesVoices() {
         assertEquals("not set", JarvisPreferences.maskKey(""))
         assertEquals("........9xyz", JarvisPreferences.maskKey("AIzaSyDummyKey9xyz"))
+        assertEquals("........abcd", JarvisPreferences.maskKey("sk-or-v1-123456abcd"))
         assertEquals("Kore", JarvisPreferences.normalizeVoice("unknown"))
         assertEquals("Aoede", JarvisPreferences.normalizeVoice("aoede"))
+    }
+
+    @Test
+    fun apiProviderParsesKeysWithGeminiDefault() {
+        assertEquals(com.jarvis.assistant.data.ApiProvider.OPENROUTER, com.jarvis.assistant.data.ApiProvider.fromKey("openrouter"))
+        assertEquals(com.jarvis.assistant.data.ApiProvider.OPENROUTER, com.jarvis.assistant.data.ApiProvider.fromKey("OPENROUTER"))
+        assertEquals(com.jarvis.assistant.data.ApiProvider.GEMINI, com.jarvis.assistant.data.ApiProvider.fromKey("gemini"))
+        assertEquals(com.jarvis.assistant.data.ApiProvider.GEMINI, com.jarvis.assistant.data.ApiProvider.fromKey(null))
+        assertEquals(com.jarvis.assistant.data.ApiProvider.GEMINI, com.jarvis.assistant.data.ApiProvider.fromKey("invalid"))
     }
 }

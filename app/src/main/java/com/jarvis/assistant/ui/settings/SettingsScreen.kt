@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.jarvis.assistant.data.AccessibilityStatus
+import com.jarvis.assistant.data.ApiProvider
 import com.jarvis.assistant.data.JarvisSettingsState
 import com.jarvis.assistant.data.LanguageMode
 import com.jarvis.assistant.ui.theme.JarvisStatusStyle
@@ -48,7 +49,10 @@ private enum class SettingsSubView {
 fun SettingsScreen(
     settings: JarvisSettingsState,
     rawApiKey: String,
+    rawOpenRouterApiKey: String,
     onSaveApiKey: (String) -> Unit,
+    onSaveOpenRouterApiKey: (key: String, model: String) -> Unit,
+    onSelectApiProvider: (ApiProvider) -> Unit,
     onSelectVoice: (String) -> Unit,
     onSelectLanguage: (LanguageMode) -> Unit,
     onToggleFastResponse: (Boolean) -> Unit,
@@ -172,8 +176,13 @@ fun SettingsScreen(
 
             SettingsSubView.API_KEY -> {
                 ApiKeyScreen(
-                    initialKey = rawApiKey,
-                    onSave = onSaveApiKey,
+                    initialProvider = settings.apiProvider,
+                    initialGeminiKey = rawApiKey,
+                    initialOpenRouterKey = rawOpenRouterApiKey,
+                    initialOpenRouterModel = settings.openRouterModel,
+                    onSaveGemini = onSaveApiKey,
+                    onSaveOpenRouter = onSaveOpenRouterApiKey,
+                    onSelectProvider = onSelectApiProvider,
                     onCancel = { subView = SettingsSubView.ROOT },
                 )
             }

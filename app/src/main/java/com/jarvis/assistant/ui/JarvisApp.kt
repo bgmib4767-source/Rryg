@@ -59,7 +59,10 @@ fun JarvisApp(
                     SettingsScreen(
                         settings = settings,
                         rawApiKey = prefs.getApiKey(),
+                        rawOpenRouterApiKey = prefs.getOpenRouterApiKey(),
                         onSaveApiKey = { key -> prefs.setApiKey(key) },
+                        onSaveOpenRouterApiKey = { key, model -> prefs.setOpenRouterApiKey(key, model) },
+                        onSelectApiProvider = { provider -> prefs.setApiProvider(provider) },
                         onSelectVoice = { voice -> prefs.setVoice(voice) },
                         onSelectLanguage = { lang -> prefs.setLanguageMode(lang) },
                         onToggleFastResponse = { fast -> prefs.setFastResponseEnabled(fast) },
